@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>Mobile Object Distance Detection with Native TTS</title>
+    <style>
+        /* Your existing styles unchanged */
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        body {
+            margin: 0;
+            background: #000;
+            overflow: hidden;
+            font-family: 'Segoe UI', system-ui, sans-serif;
+            touch-action: manipulation;
+        }
+        #video, #canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            object-fit: cover;
+        }
+        #status {
+            position: fixed;
+            top: 20px;
+            left: 10px;
+            right: 10px;
+            padding: 15px;
+            color: #fff;
+            background: rgba(0, 0, 0, 0.8);
+            backdrop-filter: blur(10px);
+            z-index: 10;
+            border-radius: 15px;
+            font-size: 16px;
+            font-weight: 600;
+            text-align: center;
+            border: 2px solid rgba(0, 150, 255, 0.5);
+            transform: translateY(-100px);
+            opacity: 0;
+            transition: all 0.3s ease;
+        }
+        #status.show {
+            transform: translateY(0);
+            opacity: 1;
+        }
+        .distance-indicator {
+            position: fixed;
+            top: 100px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: rgba(255, 255, 255, 0.1);
+            backdrop-filter: blur(10px);
+            border-radius: 20px;
+            padding: 10px 20px;
+            color: white;
+            font-size: 18px;
+            font-weight: bold;
+            z-index: 10;
+            opacity: 0;
+            transition: all 0.3s ease;
+        }
+        .distance-indicator.show {
+            opacity: 1;
+        }
+        .audio-status {
+            position: fixed;
+            top: 150px;
+            left: 10px;
+            right: 10px;
+            text-align: center;
+            color: white;
+            font-size: 12px;
+            z-index: 10;
+            opacity: 0.7;
+        }
+        .detection-countdown {
+            position: fixed;
+            top: 200px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: rgba(255, 165, 0, 0.8);
+            color: white;
+            padding: 8px 16px;
+            border-radius: 15px;
+            font-size: 14px;
+            font-weight: bold;
+            z-index: 10;
+            display: none; /* keep hidden always */
+        }
+        #loading-overlay {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: linear-gradient(135deg, #1e3c72, #2a5298);
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            z-index: 20;
+            color: white;
+            transition: opacity 0.5s ease;
+        }
+        #loading-overlay.hidden {
+            opacity: 0;
+            pointer-events: none;
+        }
+        .spinner {
+            width: 50px;
+            height: 50px;
+            border: 4px solid rgba(255, 255, 255, 0.3);
+            border-top: 4px solid #fff;
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+            margin-bottom: 20px;
+        }
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+        #loading-text {
+            font-size: 18px;
+            font-weight: 600;
+            margin-bottom: 10px;
+        }
+        #loading-subtitle {
+            font-size: 14px;
+            opacity: 0.8;
+            text-align: center;
+            max-width: 300px;
+        }
+    </style>
+</head>
+<body>
+<video id="video" autoplay muted playsinline webkit-playsinline></video>
+<canvas id="canvas"></canvas>
+
+<div id="status" class="hidden">Ready to detect objects</div>
+<div id="distance-indicator" class="distance-indicator"></div>
+<div class="audio-status" id="audio-status">Tap screen to enable audio</div>
+<div class="detection-countdown" id="countdown" style="display:none;"></div> <!-- hidden -->
+
+<div id="loading-overlay">
+    <div class="spinner"></div>
+    <div id="loading-text">Loading AI Model</div>
+    <div id="loading-subtitle">Please wait while we initialize the object detection system...</div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.10.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.2/dist/coco-ssd.min.js"></script>
+
+<script>
+    class MobileObjectDetector {
+        constructor() {
+            this.video = document.getElementById('video');
+            this.canvas = document.getElementById('canvas');
+            this.ctx = this.canvas.getContext('2d');
+            this.statusEl = document.getElementById('status');
+            this.loadingOverlay = document.getElementById('loading-overlay');
+            this.distanceIndicator = document.getElementById('distance-indicator');
+            this.audioStatus = document.getElementById('audio-status');
+            this.countdown = document.getElementById('countdown');
+
+            this.model = null;
+            this.detecting = false;
+            this.audioEnabled = true;
+            this.audioInitialized = false;
+            this.calibrationFactor = 1.0;
+            this.lastDetectionTime = 0;
+            this.detectionDelay = 2000; // 2 seconds delay
+            this.currentObject = null;
+            this.countdownInterval = null;
+
+            this.speaking = false;
+
+            this.lastSpokenFeetDistance = null; // track last spoken distance in feet
+
+            // Object dimensions in cm
+            this.objectDatabase = {
+                'person': { width: 40, height: 170, priority: 1 },
+                'car': { width: 180, height: 150, priority: 1 },
+                'bicycle': { width: 60, height: 110, priority: 1 },
+                'motorcycle': { width: 80, height: 120, priority: 1 },
+                'bus': { width: 250, height: 300, priority: 1 },
+                'truck': { width: 250, height: 350, priority: 1 },
+                'chair': { width: 50, height: 85, priority: 2 },
+                'dining table': { width: 120, height: 75, priority: 2 },
+                'couch': { width: 200, height: 85, priority: 2 },
+                'bed': { width: 150, height: 60, priority: 2 },
+                'tv': { width: 100, height: 60, priority: 2 },
+                'laptop': { width: 35, height: 25, priority: 3 },
+                'cell phone': { width: 7, height: 15, priority: 3 },
+                'book': { width: 20, height: 25, priority: 3 },
+                'bottle': { width: 6, height: 25, priority: 3 },
+                'cup': { width: 8, height: 10, priority: 3 },
+                'bowl': { width: 15, height: 8, priority: 3 },
+                'banana': { width: 3, height: 18, priority: 3 },
+                'apple': { width: 8, height: 8, priority: 3 },
+                'orange': { width: 8, height: 8, priority: 3 },
+                'clock': { width: 25, height: 25, priority: 3 },
+                'keyboard': { width: 45, height: 15, priority: 3 },
+                'mouse': { width: 6, height: 10, priority: 3 },
+                'refrigerator': { width: 60, height: 170, priority: 2 },
+                'microwave': { width: 50, height: 30, priority: 3 },
+                'toaster': { width: 30, height: 20, priority: 3 },
+                'sink': { width: 60, height: 20, priority: 2 },
+                'toilet': { width: 40, height: 75, priority: 2 },
+                'door': { width: 80, height: 200, priority: 2 }
+            };
+
+            this.init();
+        }
+
+        async init() {
+            await this.setupEventListeners();
+            await this.loadModel();
+            await this.startCamera();
+            this.hideLoading();
+            this.startDetection();
+        }
+
+        setupEventListeners() {
+            // Initialize audio on first user interaction for autoplay policy
+            document.addEventListener('click', () => this.initializeAudio(), { once: true });
+            document.addEventListener('touchstart', () => this.initializeAudio(), { once: true });
+        }
+
+        async initializeAudio() {
+            try {
+                if (window.AudioContext || window.webkitAudioContext) {
+                    const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                    if (audioContext.state === 'suspended') {
+                        await audioContext.resume();
+                    }
+                }
+
+                if ('speechSynthesis' in window) {
+                    speechSynthesis.cancel();
+                    this.audioInitialized = true;
+                    this.audioStatus.textContent = 'Audio system ready';
+                    setTimeout(() => {
+                        this.audioStatus.style.opacity = '0';
+                    }, 2000);
+                } else {
+                    this.audioStatus.textContent = 'Speech not supported on this device';
+                }
+            } catch (error) {
+                console.error('Audio initialization failed:', error);
+                this.audioStatus.textContent = 'Audio initialization failed';
+            }
+        }
+
+        async loadModel() {
+            this.updateLoading('Loading AI Model', 'Downloading lightweight neural network...');
+            try {
+                this.model = await cocoSsd.load({ base: 'mobilenet_v2' });
+                this.updateLoading('Model Ready', 'Initializing camera...');
+                console.log('Model loaded successfully');
+            } catch (error) {
+                console.error('Model loading failed:', error);
+                this.updateLoading('Model Error', 'Please refresh and try again');
+                throw error;
+            }
+        }
+
+        async startCamera() {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: {
+                        facingMode: 'environment',
+                        width: { ideal: 640, max: 1280 },
+                        height: { ideal: 480, max: 720 },
+                        frameRate: { ideal: 30, max: 30 }
+                    },
+                    audio: false
+                });
+
+                this.video.srcObject = stream;
+
+                return new Promise((resolve) => {
+                    this.video.onloadedmetadata = () => {
+                        this.canvas.width = this.video.videoWidth;
+                        this.canvas.height = this.video.videoHeight;
+                        console.log('Camera started:', this.canvas.width, 'x', this.canvas.height);
+                        resolve();
+                    };
+                });
+            } catch (error) {
+                console.error('Camera access failed:', error);
+                this.updateLoading('Camera Error', 'Please allow camera access and refresh');
+                throw error;
+            }
+        }
+
+        calculateDistance(bbox, objectClass) {
+            const [x, y, width, height] = bbox;
+            const objectData = this.objectDatabase[objectClass] || { width: 20, height: 30 };
+            const estimatedFocalLength = this.canvas.width * 0.8;
+            const widthDistance = (objectData.width * estimatedFocalLength) / width;
+            const heightDistance = (objectData.height * estimatedFocalLength) / height;
+            let distance = (widthDistance * 0.7) + (heightDistance * 0.3);
+            distance *= this.calibrationFactor;
+            const adjustments = {
+                'person': 0.9,
+                'car': 1.1,
+                'chair': 0.95,
+                'bottle': 0.8,
+                'cup': 0.8,
+                'cell phone': 0.7,
+                'book': 1.0
+            };
+            distance *= (adjustments[objectClass] || 1);
+            distance = Math.max(10, Math.min(distance, 5000));
+            return Math.round(distance);
+        }
+
+        speakDistance(objectClass, distanceCm) {
+            const feetDistance = Math.round(distanceCm * 0.0328084); // cm to feet
+
+            if (feetDistance === this.lastSpokenFeetDistance) {
+                // Same distance, no speech
+                console.log('Distance unchanged, skipping speech:', feetDistance, 'ft');
+                return;
+            }
+            this.lastSpokenFeetDistance = feetDistance;
+
+            const message = ${objectClass}, ${feetDistance} feet;
+
+            // Use native Android TTS if available
+            if (window.Android && typeof window.Android.speak === 'function') {
+                window.Android.speak(message);
+                console.log('Native speak:', message);
+                return;
+            }
+
+            if (!this.audioEnabled || !this.audioInitialized || !('speechSynthesis' in window)) {
+                console.log('Audio not available:', { enabled: this.audioEnabled, initialized: this.audioInitialized });
+                return;
+            }
+
+            speechSynthesis.cancel();
+
+            console.log('Speaking:', message);
+
+            const utterance = new SpeechSynthesisUtterance(message);
+            utterance.lang = 'en-US';
+            utterance.rate = 1.0;
+            utterance.pitch = 1.0;
+            utterance.volume = 1.0;
+
+            const voices = speechSynthesis.getVoices();
+            if (voices.length > 0) {
+                const preferredVoice = voices.find(v => v.lang.startsWith('en') &&
+                    (v.name.includes('Google') || v.name.includes('Microsoft') || v.name.includes('Alex') || v.name.includes('Samantha')));
+                utterance.voice = preferredVoice || voices[0];
+            }
+
+            utterance.onstart = () => { this.speaking = true; };
+            utterance.onend = () => { this.speaking = false; };
+            utterance.onerror = e => {
+                this.speaking = false;
+                console.error('Speech synthesis error:', e.error);
+            };
+
+            speechSynthesis.speak(utterance);
+        }
+
+        async startDetection() {
+            if (!this.model) return;
+            this.detecting = true;
+            this.statusEl.classList.remove('hidden');
+            this.statusEl.classList.add('show');
+            this.statusEl.textContent = '🎯 Scanning for objects...';
+            this.detectLoop();
+        }
+
+        async detectLoop() {
+            if (!this.detecting) return;
+
+            const now = Date.now();
+            const timeSinceLastDetection = now - this.lastDetectionTime;
+
+            try {
+                const predictions = await this.model.detect(this.video);
+                this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+
+                const validDetections = predictions.filter(p => p.score > 0.5);
+
+                if (validDetections.length > 0 && timeSinceLastDetection >= this.detectionDelay) {
+                    validDetections.sort((a, b) => {
+                        const priorityA = this.objectDatabase[a.class]?.priority || 3;
+                        const priorityB = this.objectDatabase[b.class]?.priority || 3;
+
+                        if (priorityA !== priorityB) return priorityA - priorityB;
+                        return b.score - a.score;
+                    });
+
+                    const best = validDetections[0];
+                    this.drawDetection(best);
+
+                    const distance = this.calculateDistance(best.bbox, best.class);
+                    this.updateUI(best.class, distance, best.score);
+                    this.speakDistance(best.class, distance);
+
+                    this.lastDetectionTime = now;
+                    this.currentObject = best.class;
+
+                    if (this.countdownInterval) {
+                        clearInterval(this.countdownInterval);
+                        this.countdown.style.display = 'none';
+                        this.countdownInterval = null;
+                    }
+
+                } else if (validDetections.length > 0 && timeSinceLastDetection < this.detectionDelay) {
+                    const best = validDetections[0];
+                    this.drawDetection(best);
+
+                    const distance = this.calculateDistance(best.bbox, best.class);
+                    this.updateUI(best.class, distance, best.score, true);
+
+                    if (this.countdownInterval) {
+                        clearInterval(this.countdownInterval);
+                        this.countdown.style.display = 'none';
+                        this.countdownInterval = null;
+                    }
+
+                } else {
+                    this.statusEl.textContent = '🔍 Scanning for objects...';
+                    this.distanceIndicator.classList.remove('show');
+                    if (this.countdownInterval) {
+                        clearInterval(this.countdownInterval);
+                        this.countdown.style.display = 'none';
+                        this.countdownInterval = null;
+                    }
+                }
+            } catch (error) {
+                console.error('Detection error:', error);
+            }
+
+            setTimeout(() => {
+                if (this.detecting) {
+                    requestAnimationFrame(() => this.detectLoop());
+                }
+            }, 100);
+        }
+
+        drawDetection(prediction) {
+            const [x, y, width, height] = prediction.bbox;
+
+            this.ctx.strokeStyle = '#00ff41';
+            this.ctx.lineWidth = 3;
+            this.ctx.strokeRect(x, y, width, height);
+
+            this.ctx.fillStyle = 'rgba(0, 255, 65, 0.8)';
+            this.ctx.fillRect(x, y - 30, 250, 25);
+
+            this.ctx.fillStyle = '#000';
+            this.ctx.font = 'bold 16px Arial';
+            const confidence = Math.round(prediction.score * 100);
+            this.ctx.fillText(${prediction.class} (${confidence}%), x + 5, y - 10);
+        }
+
+        updateUI(objectClass, distanceCm, confidence, inCooldown = false) {
+            const feetDistance = Math.round(distanceCm * 0.0328084);
+            let statusText = Detected ${objectClass} at ${feetDistance} ft;
+            this.statusEl.textContent = statusText;
+
+            this.distanceIndicator.textContent = ${feetDistance} ft;
+            this.distanceIndicator.classList.add('show');
+
+            if (distanceCm < 50) {
+                this.distanceIndicator.style.background = 'rgba(255, 100, 100, 0.9)';
+            } else if (distanceCm < 150) {
+                this.distanceIndicator.style.background = 'rgba(255, 200, 100, 0.9)';
+            } else if (distanceCm < 300) {
+                this.distanceIndicator.style.background = 'rgba(100, 255, 100, 0.9)';
+            } else {
+                this.distanceIndicator.style.background = 'rgba(100, 150, 255, 0.9)';
+            }
+        }
+
+        startCountdown() {
+            // Disabled countdown UI completely, no usage needed
+        }
+
+        updateLoading(title, subtitle) {
+            document.getElementById('loading-text').textContent = title;
+            document.getElementById('loading-subtitle').textContent = subtitle;
+        }
+
+        hideLoading() {
+            this.loadingOverlay.classList.add('hidden');
+        }
+    }
+
+    window.addEventListener('load', () => {
+        new MobileObjectDetector();
+    });
+</script>
+</body>
+</html>
